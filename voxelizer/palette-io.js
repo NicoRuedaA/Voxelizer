@@ -160,10 +160,8 @@
       out.grid = dst;
     }
 
-    function remapFaces(listName) {
-      const list = result[listName];
-      if (!Array.isArray(list)) return;
-      out[listName] = list.map(face => {
+    function remapFaces(list, listName) {
+      return list.map(face => {
         const v = face.color;
         if (v < 0 || v >= mapLength) {
           throw exportError('REMAP_INDEX_OUT_OF_RANGE', `${listName} color ${v} out of range for indexMap [0, ${mapLength})`);
@@ -176,8 +174,22 @@
       });
     }
 
-    remapFaces('greedyFacesList');
-    remapFaces('naiveFacesList');
+    if (Array.isArray(result.naiveFacesList)) {
+      out.naiveFacesList = remapFaces(result.naiveFacesList, 'naiveFacesList');
+    }
+    if (result.lodFaces && typeof result.lodFaces === 'object') {
+      out.lodFaces = { ...result.lodFaces };
+      for (const lod of ['high', 'medium', 'low']) {
+        if (Array.isArray(result.lodFaces[lod])) {
+          out.lodFaces[lod] = remapFaces(result.lodFaces[lod], `lodFaces.${lod}`);
+        }
+      }
+    }
+    if (out.lodFaces && Array.isArray(out.lodFaces.high)) {
+      out.greedyFacesList = out.lodFaces.high;
+    } else if (Array.isArray(result.greedyFacesList)) {
+      out.greedyFacesList = remapFaces(result.greedyFacesList, 'greedyFacesList');
+    }
 
     return out;
   }

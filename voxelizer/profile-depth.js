@@ -48,7 +48,8 @@
 
   function matchSideDepth(views, maximum, useSilhouetteDepth) {
     const descriptors = views && Array.isArray(views.views) ? views.views : [];
-    const side = descriptors.find(view => view && view.role === 'side');
+    const side = descriptors.find(view => view && view.role === 'right')
+      || descriptors.find(view => view && view.role === 'side');
     if (!side) return { enabled: false, depth: null, sourceWidth: null, clamped: false, status: STATUS.NO_SIDE_VIEW };
     if (!validRgbaPixels(side.pixels)) {
       return { enabled: false, depth: null, sourceWidth: null, clamped: false, status: STATUS.INVALID_SIDE_PIXELS };

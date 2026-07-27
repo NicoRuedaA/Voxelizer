@@ -350,7 +350,7 @@ function FakeGridHelper() { this.position = fakeVector3(); }
 
 function FakeScene() { this.children = []; this.add = function(child) { this.children.push(child); }; }
 
-function loadAppRuntime() {
+function loadAppRuntime(setupDocument) {
   const context = {};
   context.window = context;
   context.document = fakeDocument();
@@ -360,7 +360,8 @@ function loadAppRuntime() {
   context.clearTimeout = function() {};
   context.setInterval = function() { return 0; };
   context.clearInterval = function() {};
-  context.requestAnimationFrame = function() {};
+  context.__rafCalls = 0;
+  context.requestAnimationFrame = function() { return ++context.__rafCalls; };
   context.cancelAnimationFrame = function() {};
   context.devicePixelRatio = 1;
   context.SAMPLE_SPRITES = [];
@@ -393,10 +394,24 @@ function loadAppRuntime() {
     Vector3: FakeVector3,
     DoubleSide: 2,
   };
+  if (typeof setupDocument === 'function') setupDocument(context.document);
   vm.createContext(context);
   const scripts = ['transfer.js', 'batch.js', 'worker-channel.js', 'profile-depth.js', 'viewport.js', 'voxel.js', 'voxio.js', 'palette-io.js', 'zip.js', 'app.js'];
   for (const file of scripts) loadScript(file, context);
   return context;
+}
+
+function loadLodAppRuntime() {
+  return loadAppRuntime(document => {
+    const selector = document.getElementById('lodSeg');
+    for (const lod of ['high', 'medium', 'low']) {
+      const button = fakeElement(`lod-${lod}`);
+      button.dataset.lod = lod;
+      button.classList.toggle('on', lod === 'high');
+      button.setAttribute('aria-pressed', lod === 'high' ? 'true' : 'false');
+      selector.appendChild(button);
+    }
+  });
 }
 
 function makeModelResult(marker) {
@@ -594,6 +609,26 @@ test('Match profile usa el ancho de la frame lateral ya cortada del spritesheet'
   });
   const capped = ProfileDepth.actionState({ views: [{ role: 'side', pixels: makePixels(300, 1, () => [0, 0, 0, 255]) }] }, 256);
   assert.deepEqual({ depth: capped.depth, clamped: capped.clamped }, { depth: 256, clamped: true });
+});
+
+test('Match profile usa right como vista lateral visible y conserva side como compatibilidad', () => {
+  const ProfileDepth = loadProfileDepthRuntime();
+  const right = makePixels(72, 1, x => x >= 20 && x < 50
+    ? [255, 255, 255, 255]
+    : [0, 0, 0, 0]);
+  const side = makePixels(48, 1, () => [255, 255, 255, 255]);
+  const visible = ProfileDepth.actionState({ views: [{ role: 'right', pixels: right }] }, 256);
+  assert.deepEqual({ enabled: visible.enabled, depth: visible.depth, sourceWidth: visible.sourceWidth, opaqueWidth: visible.opaqueWidth }, {
+    enabled: true, depth: 30, sourceWidth: 72, opaqueWidth: 30,
+  });
+  const compatible = ProfileDepth.actionState({ views: [{ role: 'side', pixels: side }] }, 256);
+  assert.deepEqual({ enabled: compatible.enabled, depth: compatible.depth, sourceWidth: compatible.sourceWidth }, {
+    enabled: true, depth: 48, sourceWidth: 48,
+  });
+  const preferred = ProfileDepth.actionState({ views: [{ role: 'side', pixels: side }, { role: 'right', pixels: right }] }, 256);
+  assert.deepEqual({ sourceWidth: preferred.sourceWidth, opaqueWidth: preferred.opaqueWidth }, {
+    sourceWidth: 72, opaqueWidth: 30,
+  });
 });
 
 test('Match profile queda deshabilitado sin vista lateral y no infiere desde frontal', () => {
@@ -1183,6 +1218,239 @@ test('el autoajuste por bounding box elimina margenes al preparar la vista later
   assert.ok(autoPrep.previews.side.bounds.width > manualPrep.previews.side.bounds.width);
   assert.equal(autoPrep.previews.side.bounds.width, 4);
   assert.equal(autoPrep.previews.side.bounds.height, 4);
+});
+
+test('autoalineacion mapea solo ejes comparables en el espacio destino de cada proyeccion', () => {
+  const { Voxel } = loadRuntime();
+  const front = makePixels(100, 80, (x, y) => x >= 20 && x < 60 && y >= 10 && y < 70 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const back = makePixels(50, 40, (x, y) => x >= 20 && x < 30 && y >= 5 && y < 30 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const side = makePixels(30, 40, (x, y) => x < 10 && y >= 10 && y < 30 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const left = makePixels(60, 40, (x, y) => x >= 40 && y >= 10 && y < 30 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const right = makePixels(20, 160, (x, y) => x >= 10 && y >= 60 && y < 100 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const top = makePixels(50, 20, (x, y) => x >= 5 && x < 15 && y < 5 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const aligned = Voxel.autoAlignViews([
+    { role: 'front', pixels: front },
+    { role: 'back', pixels: back },
+    { role: 'side', pixels: side },
+    { role: 'left', pixels: left },
+    { role: 'right', pixels: right },
+    { role: 'top', pixels: top },
+  ], 0, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(aligned.slice(1).map(view => [view.role, view.autoOffsetX, view.autoOffsetY]))),
+    [['back', 10, 10], ['side', 0, 10], ['left', 0, 10], ['right', 0, 20], ['top', 20, 0]]
+  );
+});
+
+test('autoalineacion respeta alpha 0 para siluetas con alpha bajo', () => {
+  const { Voxel } = loadRuntime();
+  const front = makePixels(4, 4, (x, y) => x === 1 && y === 3 ? [255, 255, 255, 1] : [0, 0, 0, 0]);
+  const side = makePixels(4, 4, (x, y) => x === 3 && y === 1 ? [255, 255, 255, 1] : [0, 0, 0, 0]);
+  const aligned = Voxel.autoAlignViews([{ role: 'front', pixels: front }, { role: 'side', pixels: side }], 0, true);
+  assert.deepEqual({ offsetX: aligned[1].autoOffsetX, offsetY: aligned[1].autoOffsetY }, { offsetX: 0, offsetY: 2 });
+});
+
+test('autoalineacion no calcula offsets con alignment.autoAlign apagado', () => {
+  const { Voxel } = loadRuntime();
+  const front = makePixels(4, 4, (x, y) => y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const side = makePixels(4, 4, (x, y) => y === 1 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const aligned = Voxel.autoAlignViews([{ role: 'front', pixels: front }, { role: 'side', pixels: side }], 0, false);
+  assert.deepEqual({ offsetX: aligned[1].autoOffsetX, offsetY: aligned[1].autoOffsetY }, { offsetX: 0, offsetY: 0 });
+});
+
+test('autoalineacion alinea bounds finales despues de transforms base y autoFit por vista', () => {
+  const { Voxel } = loadRuntime();
+  const front = makePixels(12, 10, (x, y) => x >= 3 && x <= 8 && y >= 2 && y <= 8 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const back = makePixels(6, 5, (x, y) => x >= 1 && x <= 3 && y <= 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const side = makePixels(4, 5, (x, y) => x >= 1 && x <= 2 && y >= 1 && y <= 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const top = makePixels(6, 4, (x, y) => x <= 2 && y <= 2 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const config = Voxel.createDefaultConfig();
+  config.silhouette.alphaThreshold = 0;
+  config.depth.layers = 8;
+  config.alignment.autoAlign = true;
+  config.alignment.side.autoFit = true;
+  const descriptors = [
+    { role: 'back', pixels: back },
+    { role: 'side', pixels: side },
+    { role: 'top', pixels: top },
+  ];
+  const aligned = Voxel.applyAutoAlignment(config, [{ role: 'front', pixels: front }, ...descriptors]);
+  const silhouettes = Voxel.prepareSilhouettes(Voxel.normalizeConfig(aligned), { views: descriptors }, [12, 10, 8]);
+  const bounds = Object.fromEntries(silhouettes.prepared.map(view => [view.role, view.bounds]));
+  const frontBounds = Voxel.opaqueBounds(front, 0);
+  const frontCenter = (frontBounds.minX + frontBounds.maxX) / 2;
+  assert.equal(bounds.side.maxY, frontBounds.maxY);
+  assert.equal((bounds.top.minX + bounds.top.maxX) / 2, frontCenter);
+  assert.equal(bounds.back.maxY, frontBounds.maxY);
+  assert.equal((bounds.back.minX + bounds.back.maxX) / 2, 11 - frontCenter);
+});
+
+test('app activa autoAlign por defecto y el opt-out conserva side autoFit base', () => {
+  const win = loadAppRuntime();
+  const dbg = win.__dbg;
+  assert.equal(dbg.state.opts.alignment.autoAlign, true);
+  const front = makePixels(4, 4, (x, y) => y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const side = makePixels(4, 4, (x, y) => y === 1 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const views = [{ role: 'front', pixels: front }, { role: 'side', pixels: side }];
+  const active = dbg.cloneOpts(dbg.state.opts, views);
+  assert.equal(active.alignment.autoByView['side-0'].offsetY, 2);
+  const optedOut = structuredClone(dbg.state.opts);
+  optedOut.alignment.autoAlign = false;
+  optedOut.alignment.side.autoFit = true;
+  const disabled = dbg.cloneOpts(optedOut, views);
+  assert.deepEqual(JSON.parse(JSON.stringify(disabled.alignment.autoByView)), {});
+  const [normalizedSide] = win.Voxel.normalizeViewInputs({ views: [{ role: 'side', pixels: side }] }, win.Voxel.normalizeConfig(disabled));
+  assert.equal(normalizedSide.transform.autoFit, true);
+});
+
+test('normalizeViewInputs compone manual, rol, id y descriptor por campo', () => {
+  const { Voxel } = loadRuntime();
+  const pixels = makePixels(3, 3, () => [255, 255, 255, 255]);
+  const config = Voxel.createDefaultConfig();
+  Object.assign(config.alignment.side, { offsetX: 1, offsetY: 2, scale: 1.1, rotation: 5, flipX: false });
+  config.alignment.byView = {
+    left: { offsetY: 7, rotation: 15 },
+    camera: { offsetX: 9, flipX: true },
+  };
+  const [view] = Voxel.normalizeViewInputs({ views: [{
+    id: ' camera ', role: 'left', pixels, transform: { scale: 2 },
+  }] }, Voxel.normalizeConfig(config));
+  assert.deepEqual(JSON.parse(JSON.stringify(view.transform)), {
+    offsetX: 9, offsetY: 7, scale: 2, rotation: 15, flipX: true, autoFit: false,
+  });
+});
+
+test('normalizeViewInputs recorta ids y resuelve duplicados sin colisiones', () => {
+  const { Voxel } = loadRuntime();
+  const pixels = makePixels(3, 3, () => [255, 255, 255, 255]);
+  const config = Voxel.createDefaultConfig();
+  config.alignment.byView = {
+    ' camera ': { offsetX: 7 },
+    'camera-2': { offsetX: 9 },
+    left: { offsetX: 1 },
+    right: { offsetX: 2 },
+  };
+  const views = Voxel.normalizeViewInputs({ views: [
+    { id: ' camera ', role: 'left', pixels },
+    { id: 'camera', role: 'right', pixels },
+  ] }, Voxel.normalizeConfig(config));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(views.map(view => [view.id, view.transform.offsetX]))),
+    [['camera', 7], ['camera-2', 9]]
+  );
+});
+
+test('autoByView usa la identidad unica de cada descriptor aunque compartan rol', () => {
+  const { Voxel } = loadRuntime();
+  const front = makePixels(6, 6, (x, y) => y === 5 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const descriptors = [
+    { role: 'side', pixels: makePixels(6, 6, (x, y) => y === 1 ? [255, 255, 255, 255] : [0, 0, 0, 0]) },
+    { role: 'side', pixels: makePixels(6, 6, (x, y) => y === 2 ? [255, 255, 255, 255] : [0, 0, 0, 0]) },
+    { id: 'side', role: 'side', pixels: makePixels(6, 6, (x, y) => y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]) },
+  ];
+  const config = Voxel.createDefaultConfig();
+  config.silhouette.alphaThreshold = 0;
+  config.alignment.byView.side = { flipX: true };
+  const aligned = Voxel.applyAutoAlignment(config, [{ role: 'front', pixels: front }, ...descriptors]);
+  assert.deepEqual(JSON.parse(JSON.stringify(aligned.alignment.autoByView)), {
+    'side-0': { offsetY: 4 },
+    'side-1': { offsetY: 3 },
+    side: { offsetY: 2 },
+  });
+  const normalized = Voxel.normalizeViewInputs({ views: descriptors }, Voxel.normalizeConfig(aligned));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(normalized.map(view => [view.id, view.autoOffsetY, view.transform.flipX]))),
+    [['side-0', 4, true], ['side-1', 3, true], ['side', 2, true]]
+  );
+  assert.ok(descriptors.every((view, index) => index === 2 || !Object.prototype.hasOwnProperty.call(view, 'id')));
+});
+
+test('alignment.byView aplica el offset de back unicamente a la vista back', () => {
+  const { Voxel } = loadRuntime();
+  const pixels = makePixels(3, 3, () => [255, 255, 255, 255]);
+  const config = Voxel.createDefaultConfig();
+  config.alignment.side.offsetX = 4;
+  config.alignment.side.offsetY = -2;
+  config.alignment.byView = { back: { offsetX: 7, offsetY: 3 } };
+  const views = Voxel.normalizeViewInputs({ views: [
+    { role: 'back', pixels },
+    { role: 'right', pixels },
+  ] }, Voxel.normalizeConfig(config));
+  assert.deepEqual({ offsetX: views[0].transform.offsetX, offsetY: views[0].transform.offsetY }, { offsetX: 7, offsetY: 3 });
+  assert.deepEqual({ offsetX: views[1].transform.offsetX, offsetY: views[1].transform.offsetY }, { offsetX: 4, offsetY: -2 });
+});
+
+test('alignment.byView mantiene offsets distintos de left y right con los ajustes manuales compartidos', () => {
+  const { Voxel } = loadRuntime();
+  const pixels = makePixels(3, 3, () => [255, 255, 255, 255]);
+  const config = Voxel.createDefaultConfig();
+  Object.assign(config.alignment.side, { offsetX: 5, offsetY: 1, scale: 1.25, rotation: 15, flipX: true });
+  config.alignment.byView = {
+    left: { offsetX: 8, offsetY: -3 },
+    right: { offsetX: -4, offsetY: 6 },
+  };
+  const views = Voxel.normalizeViewInputs({ views: [
+    { role: 'left', pixels },
+    { role: 'right', pixels },
+  ] }, Voxel.normalizeConfig(config));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(views.map(view => ({ role: view.role, offsetX: view.transform.offsetX, offsetY: view.transform.offsetY })))),
+    [{ role: 'left', offsetX: 8, offsetY: -3 }, { role: 'right', offsetX: -4, offsetY: 6 }]
+  );
+  assert.ok(views.every(view => view.transform.scale === 1.25 && view.transform.rotation === 15 && view.transform.flipX));
+});
+
+test('cloneOpts compone autoalineacion sin mutar overrides manuales', () => {
+  const win = loadAppRuntime();
+  const dbg = win.__dbg;
+  Object.assign(dbg.state.opts.alignment.side, { offsetX: 5, offsetY: 2, rotation: 10 });
+  dbg.state.opts.alignment.byView = { right: { rotation: 20 } };
+  const front = makePixels(4, 4, (x, y) => y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const right = makePixels(4, 4, (x, y) => y === 1 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const cloned = dbg.cloneOpts(dbg.state.opts, [{ role: 'front', pixels: front }, { role: 'right', pixels: right }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(cloned.alignment.byView)), { right: { rotation: 20 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(cloned.alignment.autoByView)), { 'right-0': { offsetY: 1 } });
+  assert.deepEqual(
+    { offsetX: cloned.alignment.side.offsetX, offsetY: cloned.alignment.side.offsetY },
+    { offsetX: 5, offsetY: 2 }
+  );
+});
+
+test('los ajustes manuales laterales conservan su comportamiento sin overrides por vista', () => {
+  const { Voxel } = loadRuntime();
+  const pixels = makePixels(3, 3, () => [255, 255, 255, 255]);
+  const config = Voxel.createDefaultConfig();
+  Object.assign(config.alignment.side, { offsetX: 6, offsetY: -4, scale: 1.5, rotation: -20, flipX: true });
+  const views = Voxel.normalizeViewInputs({ views: ['side', 'left', 'right'].map(role => ({ role, pixels })) }, Voxel.normalizeConfig(config));
+  assert.ok(views.every(view => view.transform.offsetX === 6 && view.transform.offsetY === -4));
+  assert.ok(views.every(view => view.transform.scale === 1.5 && view.transform.rotation === -20 && view.transform.flipX));
+});
+
+test('cloneOpts sin autoalineacion conserva las opciones actuales sin cambios', () => {
+  const win = loadAppRuntime();
+  const dbg = win.__dbg;
+  dbg.state.autoAlignment = {};
+  const before = structuredClone(dbg.state.opts);
+  const cloned = dbg.cloneOpts();
+  assert.deepEqual(JSON.parse(JSON.stringify(cloned)), JSON.parse(JSON.stringify(before)));
+  assert.notEqual(cloned, dbg.state.opts);
+});
+
+test('applyAutoAlignment es idempotente y limpia autoByView al desactivar', () => {
+  const { Voxel } = loadRuntime();
+  const front = makePixels(4, 4, (x, y) => y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const right = makePixels(4, 4, (x, y) => y === 1 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+  const views = [{ role: 'front', pixels: front }, { role: 'right', pixels: right }];
+  const config = Voxel.createDefaultConfig();
+  config.alignment.byView = { right: { rotation: 20 } };
+  const first = Voxel.applyAutoAlignment(config, views);
+  const second = Voxel.applyAutoAlignment(first, views);
+  assert.deepEqual(JSON.parse(JSON.stringify(second.alignment.autoByView)), JSON.parse(JSON.stringify(first.alignment.autoByView)));
+  assert.deepEqual(JSON.parse(JSON.stringify(second.alignment.byView)), { right: { rotation: 20 } });
+  second.alignment.autoAlign = false;
+  const disabled = Voxel.applyAutoAlignment(second, views);
+  assert.deepEqual(JSON.parse(JSON.stringify(disabled.alignment.autoByView)), {});
+  assert.deepEqual(JSON.parse(JSON.stringify(disabled.alignment.byView)), { right: { rotation: 20 } });
 });
 
 test('rotaciones y espejos no cambian las dimensiones finales del volumen', () => {
@@ -2006,6 +2274,81 @@ test('manifest batch snapshottea una vez, genera lazy, limita memoria y nombres 
   assert.throws(() => Batch.appendOutput([], [{ name: 'x.bin', data: new Uint8Array(4) }], { bytes: 0, maxBytes: 3 }), error => error.code === 'BATCH_OUTPUT_BUDGET_EXCEEDED');
 });
 
+test('batch recalcula autoalineacion con los pixels reales de cada registro', () => {
+  const context = { window: {}, console, structuredClone, TextEncoder };
+  vm.createContext(context); loadScript('voxel.js', context); loadScript('batch.js', context);
+  const { Voxel, VoxelBatch: Batch } = context.window;
+  const alignmentA = Voxel.createDefaultConfig().alignment;
+  const alignmentB = Voxel.createDefaultConfig().alignment;
+  alignmentA.autoAlign = true;
+  alignmentB.autoAlign = true;
+  const records = [
+    {
+      name: 'first.png',
+      canvas: makePixels(4, 4, (x, y) => y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]),
+      side: makePixels(4, 4, (x, y) => y === 1 ? [255, 255, 255, 255] : [0, 0, 0, 0]),
+      alignment: alignmentA,
+    },
+    {
+      name: 'second.png',
+      canvas: makePixels(4, 4, (x, y) => y === 1 ? [255, 255, 255, 255] : [0, 0, 0, 0]),
+      side: makePixels(4, 4, (x, y) => y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 0]),
+      alignment: alignmentB,
+    },
+  ];
+  const manifest = Batch.createManifest(records, { depth: 2, alpha: 0 }, { c: 1, r: 1 }, {
+    readPixels: value => value,
+    clone: structuredClone,
+    alignmentFor: record => record.alignment,
+  });
+  const adapters = { applyAutoAlignment: Voxel.applyAutoAlignment };
+  const first = Batch.jobAt(manifest, 0, adapters);
+  const second = Batch.jobAt(manifest, 1, adapters);
+  assert.equal(first.opts.alignment.autoByView['side-0'].offsetY, 2);
+  assert.equal(second.opts.alignment.autoByView['side-0'].offsetY, -2);
+  assert.equal(first.opts.alignment.side.offsetY, 0);
+  assert.equal(second.opts.alignment.side.offsetY, 0);
+});
+
+test('batch y preview voxelizan igual con inferencia post-preprocesado en weighted', () => {
+  const context = { window: {}, console, structuredClone, TextEncoder };
+  vm.createContext(context); loadScript('voxel.js', context); loadScript('batch.js', context);
+  const { Voxel, VoxelBatch: Batch } = context.window;
+  const sheet = { c: 2, r: 1 };
+  const frontSheet = makePixels(14, 7, (x, y) => {
+    const localX = x % 7;
+    const selectedFrame = x >= 7;
+    const body = localX >= 1 && localX <= 5 && y >= 1 && y <= 5;
+    const hole = localX === 3 && y === 3;
+    return selectedFrame && body && !hole ? [220, 80, 40, 255] : [0, 0, 0, 0];
+  });
+  const opts = Voxel.createDefaultConfig();
+  opts.depth.layers = 3;
+  opts.silhouette.alphaThreshold = 0;
+  opts.silhouette.enabled = true;
+  opts.silhouette.closeRadius = 1;
+  opts.silhouette.feather = 1;
+  opts.reconstruction.mode = 'weighted';
+  opts.reconstruction.threshold = 1;
+  opts.material.enabled = false;
+  opts.inference.enabled = true;
+  opts.inference.back = true;
+  const record = { name: 'hero.png', canvas: frontSheet, alignment: opts.alignment };
+  const manifest = Batch.createManifest([record], opts, sheet, {
+    readPixels: value => value,
+    clone: structuredClone,
+    alignmentFor: item => item.alignment,
+  });
+  const job = Batch.jobAt(manifest, 1, { applyAutoAlignment: Voxel.applyAutoAlignment });
+  const previewFrame = Batch.slicePixels(frontSheet, sheet, 1);
+  const previewOpts = Voxel.applyAutoAlignment(opts, [{ role: 'front', pixels: previewFrame }]);
+  const preview = Voxel.voxelize(previewFrame, previewOpts, { views: [] });
+  const batch = Voxel.voxelize(job.pixels, job.opts, job.views);
+  assert.equal(batch.voxels, preview.voxels);
+  assert.deepEqual(Array.from(batch.grid), Array.from(preview.grid));
+  assert.equal(job.views.views.some(view => view.role === 'back'), false);
+});
+
 // ---------- Unit 1: view-merging foundation + UI role selector ----------
 
 test('app addItem crea item con datos basicos', () => {
@@ -2042,19 +2385,26 @@ test('getItemViews emite vistas desde slots del item activo', () => {
   const frontCanvas = fakeCanvas(2, 2, [255, 0, 0, 255]);
   const backCanvas = fakeCanvas(2, 2, [0, 0, 255, 255]);
   const leftCanvas = fakeCanvas(2, 2, [0, 255, 0, 255]);
+  const rightCanvas = fakeCanvas(3, 2, [255, 255, 0, 255]);
   const rec = dbg.addItem('hero.png', frontCanvas, 'done', false);
   rec.back = backCanvas;
   rec.left = leftCanvas;
+  rec.right = rightCanvas;
   const views = dbg.getItemViews(rec);
-  assert.equal(views.views.length, 2);
+  assert.equal(views.views.length, 3);
   const roles = views.views.map(view => view.role);
   assert.ok(roles.includes('back'));
   assert.ok(roles.includes('left'));
+  assert.ok(roles.includes('right'));
   assert.ok(!roles.includes('front'));
   const backView = views.views.find(view => view.role === 'back');
   assert.equal(backView.pixels.data.length, backCanvas.getContext('2d').getImageData().data.length);
   assert.equal(backView.pixels.data[0], 0);
   assert.equal(backView.pixels.data[2], 255);
+  const match = win.VoxelProfileDepth.actionState(views, 256);
+  assert.deepEqual({ enabled: match.enabled, depth: match.depth, sourceWidth: match.sourceWidth }, {
+    enabled: true, depth: 3, sourceWidth: 3,
+  });
 });
 
 test('batch manifest procesa cada registro con sus slots de vista', () => {
@@ -2461,7 +2811,7 @@ test('inferencia con back deshabilitado no genera vista trasera', () => {
   assert.equal(result.diagnostics.views.find(view => view.role === 'back'), undefined);
 });
 
-test('batch manifest incluye vista back inferida sin slot real', () => {
+test('batch delega back inferido a voxelize y conserva back explicito', () => {
   const context = { window: {}, console, structuredClone, TextEncoder };
   vm.createContext(context); loadScript('batch.js', context); loadScript('zip.js', context);
   const Batch = context.window.VoxelBatch;
@@ -2472,15 +2822,10 @@ test('batch manifest incluye vista back inferida sin slot real', () => {
   });
   assert.equal(manifest.records.length, 1);
   assert.equal(manifest.totalJobs, 1);
-  assert.ok(manifest.records[0].views.back);
-  assert.equal(manifest.records[0].views.back.w, 3);
-  assert.equal(manifest.records[0].views.back.h, 2);
-  const expectedBack = makePixels(3, 2, (x, y) => [((2 - x) * 80), y * 80, 120, 255]);
-  assert.deepEqual(Array.from(manifest.records[0].views.back.data), Array.from(expectedBack.data));
+  assert.equal(manifest.records[0].views.back, undefined);
   const job = Batch.jobAt(manifest, 0);
-  assert.equal(job.views.views.length, 1);
-  assert.equal(job.views.views[0].role, 'back');
-  assert.equal(job.views.views[0].pixels.data[0], expectedBack.data[0]);
+  assert.equal(job.views.views.some(view => view.role === 'back'), false);
+  assert.equal(job.opts.inferenceEnabled, true);
 
   const noInference = Batch.createManifest(records, { depth: 2, inferenceEnabled: false }, { c: 1, r: 1 }, {
     readPixels: value => value, clone: structuredClone, alignmentFor: () => ({}),
@@ -2495,6 +2840,30 @@ test('batch manifest incluye vista back inferida sin slot real', () => {
     readPixels: value => value, clone: structuredClone, alignmentFor: () => ({}),
   });
   assert.deepEqual(Array.from(manifestWithBack.records[0].views.back.data), Array.from(withRealBack.data));
+  const explicitJob = Batch.jobAt(manifestWithBack, 0);
+  assert.equal(explicitJob.views.views.filter(view => view.role === 'back').length, 1);
+  assert.deepEqual(Array.from(explicitJob.views.views[0].pixels.data), Array.from(withRealBack.data));
+});
+
+test('batch conserva cada frame frontal sin materializar back inferido', () => {
+  const context = { window: {}, console, structuredClone, TextEncoder };
+  vm.createContext(context); loadScript('batch.js', context);
+  const Batch = context.window.VoxelBatch;
+  const source = makePixels(6, 1, x => [x * 30, 255 - x * 30, x, 255]);
+  const manifest = Batch.createManifest([{ name: 'hero.png', canvas: source }], {
+    depth: 2, inferenceEnabled: true,
+  }, { c: 3, r: 1 }, {
+    readPixels: value => value,
+    clone: structuredClone,
+    alignmentFor: () => ({}),
+  });
+  for (let frame = 0; frame < 3; frame++) {
+    const job = Batch.jobAt(manifest, frame);
+    assert.deepEqual([job.pixels.w, job.pixels.h], [2, 1]);
+    assert.equal(job.views.views.some(view => view.role === 'back'), false);
+    assert.equal(job.opts.inferenceEnabled, true);
+    assert.deepEqual(Array.from(job.pixels.data), Array.from(Batch.slicePixels(source, { c: 3, r: 1 }, frame).data));
+  }
 });
 
 test('inferencia activada produce silueta y colores traseros desde solo frontal', () => {
@@ -2539,6 +2908,21 @@ test('toggle de inferencia actualiza state.opts.inferenceEnabled', () => {
 });
 
 // ---------- Unit 4: palette I/O and remapping ----------
+
+test('index.html carga palette-io.js antes de app.js', () => {
+  const html = fs.readFileSync(path.resolve(__dirname, '..', 'voxelizer', 'index.html'), 'utf8');
+  const scripts = [...html.matchAll(/<script\b([^>]*)\bsrc=["']([^"']+)["']([^>]*)><\/script>/gi)]
+    .map(match => ({ src: match[2], attrs: `${match[1]} ${match[3]}` }));
+  const paletteScripts = scripts.filter(script => script.src === 'palette-io.js');
+  const appScripts = scripts.filter(script => script.src === 'app.js');
+  assert.equal(paletteScripts.length, 1, 'index.html debe cargar palette-io.js exactamente una vez');
+  assert.equal(appScripts.length, 1, 'index.html debe cargar app.js exactamente una vez');
+  assert.doesNotMatch(paletteScripts[0].attrs, /\basync\b/i, 'palette-io.js no puede cargarse con async');
+  assert.doesNotMatch(appScripts[0].attrs, /\basync\b/i, 'app.js no puede cargarse con async');
+  const paletteIOIndex = scripts.indexOf(paletteScripts[0]);
+  const appIndex = scripts.indexOf(appScripts[0]);
+  assert.ok(paletteIOIndex < appIndex, 'palette-io.js debe cargarse antes de app.js');
+});
 
 // RED: parseGpl tests (task 1.1)
 test('parseGpl lee nombre y colores de un archivo .gpl valido', () => {
@@ -3982,8 +4366,446 @@ test('mesh.lod medium selects medium LOD and keeps high as default list', () => 
   config.depth.layers = 4;
    config.mesh.lod = 'medium';
    const result = Voxel.voxelize(pixels, config, {});
-   assert.equal(result.selectedLod, 'medium');
-   assert.ok(result.lodFaces.medium.length < result.lodFaces.high.length);
+    assert.equal(result.selectedLod, 'medium');
+    assert.ok(result.lodFaces.medium.length < result.lodFaces.high.length);
+});
+
+// ---------- Work Unit 2: LOD export selection and palette remap ----------
+
+function makeLodExportResult() {
+  const result = makeCubeResult();
+  result.lodFaces = {
+    high: result.greedyFacesList,
+    medium: result.greedyFacesList.slice(0, 2),
+    low: result.greedyFacesList.slice(0, 1),
+  };
+  result.selectedLod = 'high';
+  return result;
+}
+
+// RED: task 2.1
+test('exportOBJ selects the requested low LOD and disables AO', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  let annotateCalls = 0;
+  const exported = VoxIO.exportOBJ(result, {
+    lod: 'low',
+    useAO: true,
+    annotateAO() { annotateCalls++; },
+  });
+  assert.equal((exported.obj.match(/^f /gm) || []).length, 1);
+  assert.equal(annotateCalls, 0);
+  assert.match(exported.obj, /^usemtl color_0$/m);
+});
+
+// RED: task 2.1 triangulation (high LOD keeps AO)
+test('exportOBJ selects the requested high LOD and keeps AO enabled', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  let annotatedFaces = null;
+  const exported = VoxIO.exportOBJ(result, {
+    lod: 'high',
+    useAO: true,
+    annotateAO(faces) { annotatedFaces = faces; },
+  });
+  assert.equal((exported.obj.match(/^f /gm) || []).length, 6);
+  assert.equal(annotatedFaces, result.lodFaces.high);
+  assert.match(exported.obj, /vertex colors \+ AO/);
+});
+
+// RED: task 2.2
+test('buildIndexedMesh selects the requested medium LOD and disables AO', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  let annotateCalls = 0;
+  const mesh = VoxIO.buildIndexedMesh(result, {
+    lod: 'medium',
+    useAO: true,
+    annotateAO() { annotateCalls++; },
+  });
+  assert.equal(mesh.vertexCount, 8);
+  assert.equal(mesh.indices.length, 12);
+  assert.equal(annotateCalls, 0);
+});
+
+function expectedFaceVertexColors(rgb, ao) {
+  const values = [];
+  for (const factor of ao) {
+    values.push((rgb[0] / 255) * factor, (rgb[1] / 255) * factor, (rgb[2] / 255) * factor);
+  }
+  return Array.from(new Float32Array(values));
+}
+
+// RED: Work Unit 2 gate remediation, AO is high-only
+test('buildIndexedMesh ignores inherited AO in medium and low LOD vertex colors', () => {
+  const { VoxIO } = loadRuntime();
+  const rgb = [200, 120, 80];
+  const inheritedAO = [0.1, 0.25, 0.5, 0.75];
+
+  const mediumResult = makeLodExportResult();
+  mediumResult.lodFaces.medium = mediumResult.lodFaces.medium.map(face => ({ ...face, ao: inheritedAO.slice() }));
+  const medium = VoxIO.buildIndexedMesh(mediumResult, { lod: 'medium', vertexColors: true });
+
+  const lowResult = makeLodExportResult();
+  lowResult.lodFaces.low = lowResult.lodFaces.low.map(face => ({ ...face, ao: inheritedAO.slice() }));
+  const low = VoxIO.buildIndexedMesh(lowResult, { lod: 'low', vertexColors: true });
+
+  const neutralFace = expectedFaceVertexColors(rgb, [1, 1, 1, 1]);
+  assert.deepEqual(Array.from(medium.colors), [...neutralFace, ...neutralFace]);
+  assert.deepEqual(Array.from(low.colors), neutralFace);
+});
+
+// Approval/triangulation: high LOD keeps inherited AO modulation
+test('buildIndexedMesh preserves AO in high LOD vertex colors', () => {
+  const { VoxIO } = loadRuntime();
+  const rgb = [200, 120, 80];
+  const inheritedAO = [0.1, 0.25, 0.5, 0.75];
+  const result = makeLodExportResult();
+  result.lodFaces.high[0].ao = inheritedAO.slice();
+
+  const mesh = VoxIO.buildIndexedMesh(result, { lod: 'high', vertexColors: true });
+
+  assert.deepEqual(Array.from(mesh.colors.slice(0, 12)), expectedFaceVertexColors(rgb, inheritedAO));
+});
+
+// RED: task 2.2 triangulation (GLB serialization)
+test('exportGLB serializes only the requested low LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const glb = VoxIO.exportGLB(makeLodExportResult(), { lod: 'low' });
+  const parsed = parseGLB(glb);
+  const totalIndices = parsed.json.meshes[0].primitives
+    .map(primitive => parsed.json.accessors[primitive.indices].count)
+    .reduce((sum, count) => sum + count, 0);
+  assert.equal(totalIndices, 6);
+});
+
+// RED: task 2.2 empty selected LOD
+test('buildIndexedMesh rejects an empty selected LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  result.lodFaces.low = [];
+  assertLodSelectionError(() => VoxIO.buildIndexedMesh(result, { lod: 'low' }), 'LOD_FACES_EMPTY', /selected low LOD is empty/i);
+});
+
+test('exportGLB rejects an empty selected LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  result.lodFaces.low = [];
+  assertLodSelectionError(() => VoxIO.exportGLB(result, { lod: 'low' }), 'LOD_FACES_EMPTY', /selected low LOD is empty/i);
+});
+
+// RED: task 2.3
+test('exportFBX serializes only the requested low LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const fbx = VoxIO.exportFBX(makeLodExportResult(), { lod: 'low' });
+  const polygons = parseFBXArray(fbx, 'PolygonVertexIndex');
+  assert.ok(polygons, 'PolygonVertexIndex array must exist');
+  assert.equal(polygons.values.length, 6);
+});
+
+// RED: task 2.3 triangulation (empty selected LOD)
+test('exportFBX rejects an empty selected LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  result.lodFaces.low = [];
+  assertLodSelectionError(() => VoxIO.exportFBX(result, { lod: 'low' }), 'LOD_FACES_EMPTY', /selected low LOD is empty/i);
+});
+
+function assertLodSelectionError(call, code, message) {
+  assert.throws(call, error => {
+    assert.equal(error.code, code);
+    assert.match(error.message, message);
+    return true;
+  });
+}
+
+// RED: Work Unit 2 gate remediation, explicit invalid LOD
+test('all mesh exporters reject an explicitly invalid LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  assertLodSelectionError(() => VoxIO.exportOBJ(result, { lod: 'ultra' }), 'LOD_INVALID', /ultra.*high.*medium.*low/i);
+  assertLodSelectionError(() => VoxIO.buildIndexedMesh(result, { lod: 'ultra' }), 'LOD_INVALID', /ultra.*high.*medium.*low/i);
+  assertLodSelectionError(() => VoxIO.exportGLB(result, { lod: 'ultra' }), 'LOD_INVALID', /ultra.*high.*medium.*low/i);
+  assertLodSelectionError(() => VoxIO.exportFBX(result, { lod: 'ultra' }), 'LOD_INVALID', /ultra.*high.*medium.*low/i);
+});
+
+// RED: Work Unit 2 gate remediation, explicit valid key with invalid storage
+test('all mesh exporters reject a missing or non-array explicitly selected LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const missing = makeLodExportResult();
+  delete missing.lodFaces.medium;
+  assertLodSelectionError(() => VoxIO.exportOBJ(missing, { lod: 'medium' }), 'LOD_FACES_INVALID', /medium.*missing or invalid/i);
+  assertLodSelectionError(() => VoxIO.buildIndexedMesh(missing, { lod: 'medium' }), 'LOD_FACES_INVALID', /medium.*missing or invalid/i);
+
+  const nonArray = makeLodExportResult();
+  nonArray.lodFaces.medium = {};
+  assertLodSelectionError(() => VoxIO.exportGLB(nonArray, { lod: 'medium' }), 'LOD_FACES_INVALID', /medium.*missing or invalid/i);
+  assertLodSelectionError(() => VoxIO.exportFBX(nonArray, { lod: 'medium' }), 'LOD_FACES_INVALID', /medium.*missing or invalid/i);
+});
+
+// Approval/triangulation: omitted lod preserves legacy fallback
+test('all mesh exporters preserve greedyFacesList fallback when lod is omitted', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeCubeResult();
+  result.selectedLod = 'medium';
+
+  const obj = VoxIO.exportOBJ(result, {});
+  assert.equal((obj.obj.match(/^f /gm) || []).length, 6);
+
+  const mesh = VoxIO.buildIndexedMesh(result, {});
+  assert.equal(mesh.indices.length, 36);
+
+  const glb = parseGLB(VoxIO.exportGLB(result, {}));
+  const glbIndices = glb.json.meshes[0].primitives
+    .map(primitive => glb.json.accessors[primitive.indices].count)
+    .reduce((sum, count) => sum + count, 0);
+  assert.equal(glbIndices, 36);
+
+  const fbx = parseFBXArray(VoxIO.exportFBX(result, {}), 'PolygonVertexIndex');
+  assert.ok(fbx, 'PolygonVertexIndex array must exist');
+  assert.equal(fbx.values.length, 36);
+});
+
+// RED: Work Unit 2 gate remediation, explicit empty OBJ selection
+test('exportOBJ rejects an empty explicitly selected LOD', () => {
+  const { VoxIO } = loadRuntime();
+  const result = makeLodExportResult();
+  result.lodFaces.low = [];
+  assertLodSelectionError(() => VoxIO.exportOBJ(result, { lod: 'low' }), 'LOD_FACES_EMPTY', /selected low LOD is empty/i);
+});
+
+// RED: task 2.4
+test('applyRemap remaps every LOD face list', () => {
+  const PaletteIO = loadPaletteIORuntime();
+  const result = makeRemapResult();
+  result.lodFaces = {
+    high: [{ ...result.greedyFacesList[0], color: 0 }],
+    medium: [{ ...result.greedyFacesList[0], color: 1 }],
+    low: [
+      { ...result.greedyFacesList[0], color: 0 },
+      { ...result.greedyFacesList[0], color: 1 },
+    ],
+  };
+  const remapped = PaletteIO.applyRemap(result, [[0, 255, 0], [255, 0, 0]], [1, 0]);
+  assert.deepEqual(Array.from(remapped.lodFaces.high, face => face.color), [1]);
+  assert.deepEqual(Array.from(remapped.lodFaces.medium, face => face.color), [0]);
+  assert.deepEqual(Array.from(remapped.lodFaces.low, face => face.color), [1, 0]);
+});
+
+// RED: task 2.4 triangulation (merged palette and immutable source)
+test('applyRemap merges LOD face colors without mutating the source LODs', () => {
+  const PaletteIO = loadPaletteIORuntime();
+  const result = makeRemapResult();
+  result.lodFaces = {
+    high: [{ ...result.greedyFacesList[0], color: 0 }],
+    medium: [{ ...result.greedyFacesList[0], color: 1 }],
+    low: [{ ...result.greedyFacesList[0], color: 1 }],
+  };
+  const remapped = PaletteIO.applyRemap(result, [[255, 255, 0]], [0, 0]);
+  assert.deepEqual(Array.from(remapped.lodFaces.high, face => face.color), [0]);
+  assert.deepEqual(Array.from(remapped.lodFaces.medium, face => face.color), [0]);
+  assert.deepEqual(Array.from(remapped.lodFaces.low, face => face.color), [0]);
+  assert.equal(result.lodFaces.medium[0].color, 1);
+  assert.notEqual(remapped.lodFaces, result.lodFaces);
+});
+
+// RED: Work Unit 2 gate remediation, high/legacy reference identity
+test('applyRemap preserves remapped high and greedyFacesList reference identity', () => {
+  const PaletteIO = loadPaletteIORuntime();
+  const result = makeRemapResult();
+  result.greedyFacesList = [
+    { ...result.greedyFacesList[0], color: 0 },
+    { ...result.greedyFacesList[0], color: 1 },
+  ];
+  result.lodFaces = {
+    high: result.greedyFacesList,
+    medium: [{ ...result.greedyFacesList[0], color: 1 }],
+    low: [{ ...result.greedyFacesList[0], color: 0 }],
+  };
+  const originalHigh = result.greedyFacesList;
+  const originalMedium = result.lodFaces.medium;
+  const originalLow = result.lodFaces.low;
+
+  const remapped = PaletteIO.applyRemap(result, [[0, 255, 0], [255, 0, 0]], [1, 0]);
+
+  assert.equal(remapped.greedyFacesList, remapped.lodFaces.high);
+  assert.notEqual(remapped.greedyFacesList, originalHigh);
+  assert.deepEqual(Array.from(remapped.greedyFacesList, face => face.color), [1, 0]);
+  assert.deepEqual(Array.from(remapped.lodFaces.medium, face => face.color), [0]);
+  assert.deepEqual(Array.from(remapped.lodFaces.low, face => face.color), [1]);
+  assert.equal(result.greedyFacesList, result.lodFaces.high);
+  assert.deepEqual(Array.from(originalHigh, face => face.color), [0, 1]);
+  assert.deepEqual(Array.from(originalMedium, face => face.color), [1]);
+  assert.deepEqual(Array.from(originalLow, face => face.color), [0]);
+});
+
+// ---------- Work Unit 3: LOD preview and export selector ----------
+
+// RED: task 3.1
+test('index.html exposes one accessible segmented LOD selector in the Mesh group', () => {
+  const html = fs.readFileSync(path.resolve(__dirname, '..', 'voxelizer', 'index.html'), 'utf8');
+  const meshGroup = html.match(/<div class="grp">\s*<div class="sec-h"><span>Malla<\/span>[\s\S]*?<\/div>\s*<\/div>/);
+  assert.ok(meshGroup, 'Mesh group must exist');
+  const selectors = [...meshGroup[0].matchAll(/<div class="seg" id="lodSeg"([^>]*)>([\s\S]*?)<\/div>/g)];
+  assert.equal(selectors.length, 1, 'Mesh group must contain exactly one LOD selector');
+  assert.match(selectors[0][1], /role="group"/);
+  assert.match(selectors[0][1], /aria-label="[^"]+"/);
+  const buttons = [...selectors[0][2].matchAll(/<button([^>]*)data-lod="(high|medium|low)"([^>]*)>([^<]+)<\/button>/g)];
+  assert.deepEqual(buttons.map(button => button[2]), ['high', 'medium', 'low']);
+  for (const button of buttons) {
+    const attrs = `${button[1]} ${button[3]}`;
+    assert.match(attrs, /type="button"/);
+    assert.match(attrs, /aria-pressed="(?:true|false)"/);
+  }
+});
+
+// RED: task 3.2 default state
+test('LOD selector initializes preview state and accessibility at high', () => {
+  const win = loadLodAppRuntime();
+  const buttons = win.document.getElementById('lodSeg').children;
+  assert.equal(win.__dbg.state.previewLod, 'high');
+  assert.equal(buttons.length, 3);
+  assert.equal(buttons[0].classList.contains('on'), true);
+  assert.equal(buttons[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(buttons[1].classList.contains('on'), false);
+  assert.equal(buttons[1].getAttribute('aria-pressed'), 'false');
+});
+
+// RED: task 3.2 listener and state reflection
+test('LOD selector listener reflects medium and low in preview and export state', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const buttons = win.document.getElementById('lodSeg').children;
+  dbg.state.last = makeLodExportResult();
+
+  buttons[1].dispatchEvent({ type: 'click' });
+  assert.equal(dbg.state.previewLod, 'medium');
+  assert.equal(dbg.state.opts.lod, 'medium');
+  assert.equal(buttons[1].classList.contains('on'), true);
+  assert.equal(buttons[1].getAttribute('aria-pressed'), 'true');
+  assert.equal(buttons[0].getAttribute('aria-pressed'), 'false');
+
+  buttons[2].dispatchEvent({ type: 'click' });
+  assert.equal(dbg.state.previewLod, 'low');
+  assert.equal(dbg.state.opts.lod, 'low');
+  assert.equal(buttons[2].classList.contains('on'), true);
+  assert.equal(buttons[1].getAttribute('aria-pressed'), 'false');
+});
+
+// RED: task 3.3 selected preview geometry
+test('buildModel rebuilds geometry from the selected medium and low LOD faces', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const result = makeLodExportResult();
+
+  dbg.state.previewLod = 'medium';
+  dbg.buildModel(result);
+  assert.equal(dbg.mesh.geometry.index.length, 12);
+
+  dbg.state.previewLod = 'low';
+  dbg.buildModel(result);
+  assert.equal(dbg.mesh.geometry.index.length, 6);
+});
+
+// RED: task 3.3 legacy fallback and unavailable lower LOD
+test('buildModel falls back to legacy faces only for high preview LOD', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const legacy = makeCubeResult();
+
+  dbg.state.previewLod = 'high';
+  dbg.buildModel(legacy);
+  assert.equal(dbg.mesh.geometry.index.length, 36);
+
+  dbg.state.previewLod = 'medium';
+  assert.throws(() => dbg.buildModel(legacy), /medium.*unavailable/i);
+});
+
+// RED: task 3.4 interactive export wiring
+test('collectResultFiles passes the selected preview LOD to OBJ GLB and FBX', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const seen = {};
+  win.VoxIO.exportOBJ = (result, options) => { seen.obj = options.lod; return { obj: '', mtl: '' }; };
+  win.VoxIO.exportGLB = (result, options) => { seen.glb = options.lod; return new Uint8Array([1]); };
+  win.VoxIO.exportFBX = (result, options) => { seen.fbx = options.lod; return 'fbx'; };
+  dbg.state.previewLod = 'low';
+  dbg.state.opts.lod = 'high';
+
+  dbg.collectResultFiles('hero', makeLodExportResult(), true, false, true, true);
+
+  assert.deepEqual(seen, { obj: 'low', glb: 'low', fbx: 'low' });
+});
+
+// RED: task 3.4 batch snapshot triangulation
+test('collectResultFiles preserves an explicit batch LOD instead of preview state', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const seen = {};
+  win.VoxIO.exportOBJ = (result, options) => { seen.obj = options.lod; return { obj: '', mtl: '' }; };
+  win.VoxIO.exportGLB = (result, options) => { seen.glb = options.lod; return new Uint8Array([1]); };
+  win.VoxIO.exportFBX = (result, options) => { seen.fbx = options.lod; return 'fbx'; };
+  dbg.state.previewLod = 'low';
+
+  dbg.collectResultFiles('hero', makeLodExportResult(), true, false, true, true, { ...dbg.state.opts, lod: 'medium' });
+
+  assert.deepEqual(seen, { obj: 'medium', glb: 'medium', fbx: 'medium' });
+});
+
+// RED: task 3.5 mesh-default reset
+test('resetMesh restores the default high preview and export LOD', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const buttons = win.document.getElementById('lodSeg').children;
+  dbg.state.last = makeLodExportResult();
+  dbg.buildModel(dbg.state.last);
+  buttons[2].dispatchEvent({ type: 'click' });
+  assert.equal(dbg.state.previewLod, 'low');
+
+  win.document.getElementById('resetMesh').dispatchEvent({ type: 'click' });
+
+  assert.equal(dbg.state.previewLod, 'high');
+  assert.equal(dbg.state.opts.lod, 'high');
+  assert.equal(buttons[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(buttons[2].getAttribute('aria-pressed'), 'false');
+});
+
+// RED: task 3.6 preview-only rebuild
+test('LOD selector rebuilds the selected preview without scheduling voxelization', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const result = makeLodExportResult();
+  const buttons = win.document.getElementById('lodSeg').children;
+  dbg.state.last = result;
+  dbg.buildModel(result);
+  const rafCalls = win.__rafCalls;
+  assert.equal(dbg.mesh.geometry.index.length, 36);
+
+  buttons[1].dispatchEvent({ type: 'click' });
+
+  assert.equal(dbg.state.previewLod, 'medium');
+  assert.equal(dbg.state.last, result);
+  assert.equal(dbg.mesh.geometry.index.length, 12);
+  assert.equal(win.__rafCalls, rafCalls);
+});
+
+// RED: task 3.6 unavailable lower LOD policy
+test('LOD selector disables unavailable lower previews without substituting high', () => {
+  const win = loadLodAppRuntime();
+  const dbg = win.__dbg;
+  const legacy = makeCubeResult();
+  const buttons = win.document.getElementById('lodSeg').children;
+  dbg.state.last = legacy;
+  dbg.buildModel(legacy);
+  const rafCalls = win.__rafCalls;
+
+  assert.equal(buttons[0].disabled, false);
+  assert.equal(buttons[1].disabled, true);
+  assert.equal(buttons[2].disabled, true);
+  buttons[1].dispatchEvent({ type: 'click' });
+  assert.equal(dbg.state.previewLod, 'high');
+  assert.equal(dbg.mesh.geometry.index.length, 36);
+  assert.equal(win.__rafCalls, rafCalls);
 });
 
 test('staff at edge survives strict mode with mirrored back view', () => {
@@ -4186,4 +5008,3 @@ test('preserve-front mode keeps thin components even with mismatched back view',
   assert.ok(result.grid[staffIndex] >= 0, 'preserve-front keeps staff without back support');
   assert.ok(result.voxels >= 84, `should have all front voxels, got ${result.voxels}`);
 });
-

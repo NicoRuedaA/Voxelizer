@@ -38,21 +38,6 @@
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneValue(item)]));
     return value;
   }
-  function _mirrorBack(source) {
-    const { w, h, data } = source;
-    const mirrored = new data.constructor(w * h * 4);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const src = (w - 1 - x + w * y) * 4;
-        const dst = (x + w * y) * 4;
-        mirrored[dst] = data[src];
-        mirrored[dst + 1] = data[src + 1];
-        mirrored[dst + 2] = data[src + 2];
-        mirrored[dst + 3] = data[src + 3];
-      }
-    }
-    return { w, h, data: mirrored };
-  }
   function slicePixels(source, sheet, frame) {
     const cols = Math.max(1, sheet.c | 0), rows = Math.max(1, sheet.r | 0);
     if (cols === 1 && rows === 1) return source;
@@ -93,9 +78,6 @@
       for (const kind of ['back', 'left', 'right', 'side', 'top', 'depthMap']) {
         if (record[kind]) viewSnapshots[kind] = snapshotPixels(record[kind], `${record.name} ${kind}`);
       }
-      if (opts.inferenceEnabled && !viewSnapshots.back) {
-        viewSnapshots.back = _mirrorBack(source);
-      }
       const itemOpts = clone(opts);
       itemOpts.alignment = clone(alignmentFor(record));
       const frameW = Math.floor(source.w / Math.max(1, sheet.c | 0));
@@ -115,11 +97,12 @@
     if (expectedOutputBytes > MAX_BATCH_EXPECTED_OUTPUT_BYTES) throw budgetError('BATCH_EXPECTED_OUTPUT_BUDGET_EXCEEDED', `Estimated batch output is ${expectedOutputBytes} bytes; maximum is ${MAX_BATCH_EXPECTED_OUTPUT_BYTES}`);
     return { records: snapshots, sheet: clone(sheet), totalFrames: frames, totalJobs, inputBytes, expectedOutputBytes };
   }
-  function jobAt(manifest, index) {
+  function jobAt(manifest, index, adapters) {
     if (!Number.isInteger(index) || index < 0 || index >= manifest.totalJobs) return null;
     const recordIndex = Math.floor(index / manifest.totalFrames), frame = index % manifest.totalFrames;
     const record = manifest.records[recordIndex];
     if (!record || record.role !== 'front') return null;
+    const pixels = manifest.totalFrames === 1 ? cloneValue(record.source) : slicePixels(record.source, manifest.sheet, frame);
     const views = { frame, views: [] };
     for (const kind of Object.keys(record.views)) {
       const source = record.views[kind];
@@ -128,17 +111,21 @@
       const pixels = metadata.frameMode === 'sheet' ? slicePixels(source, manifest.sheet, frame) : cloneValue(source);
       views.views.push({ role: viewRole(kind), pixels, confidence: 1, frameMetadata: { ...cloneValue(metadata), selectedFrame: frame } });
     }
-    return {
+    const job = {
       recordIndex,
       record: record.uiRecord,
       name: record.name,
       archiveBase: record.archiveBase,
       frame,
       totalFrames: manifest.totalFrames,
-      pixels: manifest.totalFrames === 1 ? cloneValue(record.source) : slicePixels(record.source, manifest.sheet, frame),
+      pixels,
       opts: cloneValue(record.opts),
       views,
     };
+    if (adapters && typeof adapters.applyAutoAlignment === 'function') {
+      job.opts = adapters.applyAutoAlignment(job.opts, [{ role: 'front', pixels: job.pixels }, ...job.views.views]);
+    }
+    return job;
   }
   function createProgress(manifest) {
     return manifest.records.map(() => ({ processed: 0, succeeded: 0, failed: 0, status: 'queued' }));

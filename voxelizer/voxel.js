@@ -62,9 +62,11 @@ const DEFAULT_CONFIG = {
     resampling: 'nearest',
   },
   alignment: {
-    autoFit: false,
+    autoAlign: true,
     side: { offsetX: 0, offsetY: 0, scale: 1, rotation: 0, flipX: false, autoFit: false },
     top: { offsetX: 0, offsetY: 0, scale: 1, rotation: 0, flipX: false, autoFit: false },
+    byView: {},
+    autoByView: {},
   },
   reconstruction: {
     mode: 'strict',
@@ -230,6 +232,53 @@ function _normalizeViewTransform(input) {
     autoFit: _coerceBool(source.autoFit, false),
   };
 }
+function _normalizeViewTransformPatch(input) {
+  if (!_isObject(input)) return {};
+  const normalized = _normalizeViewTransform(input);
+  const out = {};
+  for (const key of ['offsetX', 'offsetY', 'scale', 'rotation', 'flipX', 'autoFit']) {
+    if (key in input) out[key] = normalized[key];
+  }
+  return out;
+}
+function _normalizeViewTransformMap(input) {
+  if (!_isObject(input)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(input)) {
+    const normalizedKey = key.trim();
+    if (normalizedKey && _isObject(value)) {
+      out[normalizedKey] = { ...(out[normalizedKey] || {}), ..._normalizeViewTransformPatch(value) };
+    }
+  }
+  return out;
+}
+function _normalizeAutoOffsetMap(input) {
+  if (!_isObject(input)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(input)) {
+    const normalizedKey = key.trim();
+    if (!normalizedKey || !_isObject(value)) continue;
+    const patch = {};
+    if ('offsetX' in value) patch.offsetX = _clampNumber(value.offsetX, -4096, 4096, 0);
+    if ('offsetY' in value) patch.offsetY = _clampNumber(value.offsetY, -4096, 4096, 0);
+    if (Object.keys(patch).length) out[normalizedKey] = patch;
+  }
+  return out;
+}
+function _createViewIdRegistry() {
+  return { used: new Set() };
+}
+function _claimViewId(value, fallback, registry) {
+  const explicit = typeof value === 'string' && value.trim() ? value.trim() : null;
+  const base = explicit || fallback;
+  let id = base, suffix = 2;
+  while (registry.used.has(id)) id = `${base}-${suffix++}`;
+  registry.used.add(id);
+  return { id, explicit: !!explicit };
+}
+function _normalizeViewRole(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
 function createDefaultConfig() {
   return _cloneConfig(DEFAULT_CONFIG);
 }
@@ -271,9 +320,11 @@ function normalizeConfig(input) {
       resampling: _pickEnum(merged.silhouette && merged.silhouette.resampling, RESAMPLING_MODES, DEFAULT_CONFIG.silhouette.resampling),
     },
     alignment: {
-      autoFit: _coerceBool(merged.alignment && merged.alignment.autoFit, DEFAULT_CONFIG.alignment.autoFit),
+      autoAlign: _coerceBool(merged.alignment && merged.alignment.autoAlign, DEFAULT_CONFIG.alignment.autoAlign),
       side: _normalizeViewTransform(merged.alignment && merged.alignment.side),
       top: _normalizeViewTransform(merged.alignment && merged.alignment.top),
+      byView: _normalizeViewTransformMap(merged.alignment && merged.alignment.byView),
+      autoByView: _normalizeAutoOffsetMap(merged.alignment && merged.alignment.autoByView),
     },
     reconstruction: {
       mode: _pickEnum(merged.reconstruction && merged.reconstruction.mode, RECONSTRUCTION_MODES, DEFAULT_CONFIG.reconstruction.mode),
@@ -460,7 +511,7 @@ function _assertVoxelBudget(w, h, depth) {
 // ---- opaque bounds (silhouette BBox) ----
 function opaqueBounds(pixels, alphaThreshold) {
   if (!pixels || !pixels.w || !pixels.h) return null;
-  const thresh = alphaThreshold || 40;
+  const thresh = alphaThreshold == null ? 40 : alphaThreshold;
   let minX = pixels.w, minY = pixels.h, maxX = -1, maxY = -1;
   for (let y = 0; y < pixels.h; y++) {
     for (let x = 0; x < pixels.w; x++) {
@@ -1268,14 +1319,13 @@ function normalizeViewInputs(views, config) {
   if (source.side && !inputs.some(view => view && view.role === 'side')) inputs.push({ role: 'side', pixels: source.side });
   if (source.top && !inputs.some(view => view && view.role === 'top')) inputs.push({ role: 'top', pixels: source.top });
   if (source.depthMap && !inputs.some(view => view && view.role === 'depthmap')) inputs.push({ role: 'depthmap', pixels: source.depthMap });
-  const seenIds = new Set();
+  const idRegistry = _createViewIdRegistry();
   return inputs.map((input, index) => {
     if (!_isObject(input)) return { id: `view-${index}`, role: '', valid: false, issues: [{ code: 'MALFORMED_VIEW', message: 'View descriptor must be an object.' }] };
     const descriptor = input;
-    const role = typeof descriptor.role === 'string' ? descriptor.role.toLowerCase() : '';
-    let id = typeof descriptor.id === 'string' && descriptor.id.trim() ? descriptor.id.trim() : `${role || 'view'}-${index}`;
-    if (seenIds.has(id)) id = `${id}-${index}`;
-    seenIds.add(id);
+    const role = _normalizeViewRole(descriptor.role);
+    const claimedId = _claimViewId(descriptor.id, `${role || 'view'}-${index}`, idRegistry);
+    const id = claimedId.id;
     const issues = [];
     const frameIndex = Math.max(0, source.frame | 0);
     const selectedPixels = Array.isArray(descriptor.frames)
@@ -1286,8 +1336,18 @@ function normalizeViewInputs(views, config) {
       try { pixels = validatePixels(selectedPixels, `views[${index}]`); }
       catch (error) { issues.push({ code: error.code || 'INVALID_VIEW_PIXELS', message: error.message }); }
     }
-    const configured = (role === 'left' || role === 'right' || role === 'side') ? config.alignment.side
+    const shared = (role === 'left' || role === 'right' || role === 'side') ? config.alignment.side
       : (role === 'top' ? config.alignment.top : {});
+    const byView = config.alignment.byView || {};
+    const configured = {
+      ...shared,
+      ...(byView[role] || {}),
+      ...(claimedId.explicit ? (byView[id] || {}) : {}),
+      ...(descriptor.transform || {}),
+    };
+    const transform = _normalizeViewTransform(configured);
+    const autoByView = config.alignment.autoAlign ? (config.alignment.autoByView || {}) : {};
+    const automatic = autoByView[id] || {};
     const canonical = CANONICAL_ORIENTATIONS[role] || null;
     const orientation = descriptor.orientation == null ? canonical : descriptor.orientation;
     if (!canonical) issues.push({ code: 'UNSUPPORTED_VIEW_ROLE', message: `View role "${role || '(missing)'}" has no calibrated projector.` });
@@ -1307,7 +1367,10 @@ function normalizeViewInputs(views, config) {
       role,
       pixels,
       materialEvidence: descriptor.materialEvidence !== false,
-      transform: _normalizeViewTransform({ ...configured, ...(descriptor.transform || {}) }),
+      transform,
+      autoOffsetX: _clampNumber(automatic.offsetX, -4096, 4096, 0),
+      autoOffsetY: _clampNumber(automatic.offsetY, -4096, 4096, 0),
+      alignmentKey: id,
       confidence: _clampNumber(descriptor.confidence, 0, 1, 1),
       orientation,
       id,
@@ -1359,9 +1422,7 @@ function _assertAuxiliaryBudgets(inputs, silhouette) {
   return { pixels, bytes, morphologyWork };
 }
 function transformViews(views, config) {
-  const inputs = normalizeViewInputs(views, config);
-  const autoFit = !!(config.alignment && config.alignment.autoFit);
-  return inputs.map(input => ({ ...input, transform: { ...input.transform, autoFit: autoFit || input.transform.autoFit } }));
+  return normalizeViewInputs(views, config);
 }
 function prepareSilhouettes(config, views, dims) {
   const [W, H, D] = dims;
@@ -1375,7 +1436,12 @@ function prepareSilhouettes(config, views, dims) {
     if (!view.valid || !view.pixels || (!isLateral && !isTop && view.role !== 'back')) continue;
     const dw = isLateral ? D : (isTop ? W : W);
     const dh = isLateral ? H : (isTop ? D : H);
-    const transform = _landmarkTransform(view, dw, dh);
+    const baseTransform = _landmarkTransform(view, dw, dh);
+    const transform = {
+      ...baseTransform,
+      offsetX: baseTransform.offsetX + view.autoOffsetX,
+      offsetY: baseTransform.offsetY + view.autoOffsetY,
+    };
     const meta = _prepareViewMask(view.pixels, alpha, dw, dh, transform, config.silhouette);
     const inverse = new Uint8Array(meta.mask.length);
     for (let i = 0; i < inverse.length; i++) inverse[i] = meta.mask[i] ? 0 : 1;
@@ -2299,31 +2365,94 @@ function _hasRealBack(views) {
 }
 
 // ---- auto-alignment between views ----
-function autoAlignViews(views, alphaThreshold) {
-  if (!views || !Array.isArray(views)) return views;
-  const thresh = alphaThreshold || 40;
-  // Find front view as reference
-  const front = views.find(v => v.role === 'front' && v.pixels);
-  if (!front) return views;
-  const refBounds = opaqueBounds(front.pixels, thresh);
-  if (!refBounds) return views;
-  const refBottom = refBounds.maxY;
-  const refCenterX = (refBounds.minX + refBounds.maxX) / 2;
-
-  const refHeight = refBounds.height;
-  const refWidth = refBounds.width;
-
+function _projectionDimensions(role, dims) {
+  const [W, H, D] = dims;
+  if (role === 'side' || role === 'left' || role === 'right') return [D, H];
+  if (role === 'top') return [W, D];
+  if (role === 'back') return [W, H];
+  return null;
+}
+function _transformedMaskBounds(view, dims, config) {
+  const projected = _projectionDimensions(view.role, dims);
+  if (!projected || !view.valid || !view.pixels) return null;
+  const [dw, dh] = projected;
+  const transform = _landmarkTransform(view, dw, dh);
+  const mask = _preprocessMask(
+    _maskFrom(view.pixels, config.silhouette.alphaThreshold),
+    view.pixels.w,
+    view.pixels.h,
+    config.silhouette
+  );
+  return _transformMask(mask, view.pixels.w, view.pixels.h, dw, dh, transform, config.silhouette.resampling).bounds;
+}
+function _calculateAutoAlignment(config, views) {
+  const descriptors = Array.isArray(views) ? views : [];
+  const front = descriptors.find(view => _normalizeViewRole(view && view.role) === 'front' && view.pixels);
+  const auxiliary = descriptors.filter(view => _normalizeViewRole(view && view.role) !== 'front');
+  const inputs = normalizeViewInputs({ views: auxiliary }, config);
+  const offsets = inputs.map(view => ({ role: view.role, id: view.id, alignmentKey: view.alignmentKey, offsetX: 0, offsetY: 0 }));
+  const autoByView = {};
+  if (!config.alignment.autoAlign || !front) return { autoByView, inputs, offsets };
+  const frontMask = _preprocessMask(
+    _maskFrom(front.pixels, config.silhouette.alphaThreshold),
+    front.pixels.w,
+    front.pixels.h,
+    config.silhouette
+  );
+  const frontBounds = _maskBounds(frontMask, front.pixels.w, front.pixels.h);
+  if (!frontBounds) return { autoByView, inputs, offsets };
+  const dims = [front.pixels.w, front.pixels.h, config.depth.layers];
+  const frontCenter = (frontBounds.minX + frontBounds.maxX) / 2;
+  for (let index = 0; index < inputs.length; index++) {
+    const view = inputs[index];
+    const bounds = _transformedMaskBounds(view, dims, config);
+    if (!bounds) continue;
+    let offsetX = 0, offsetY = 0;
+    if (view.role === 'back') {
+      offsetX = Math.round(((dims[0] - 1) - frontCenter) - ((bounds.minX + bounds.maxX) / 2));
+      offsetY = frontBounds.maxY - bounds.maxY;
+    } else if (view.role === 'side' || view.role === 'left' || view.role === 'right') {
+      offsetY = frontBounds.maxY - bounds.maxY;
+    } else if (view.role === 'top') {
+      offsetX = Math.round(frontCenter - ((bounds.minX + bounds.maxX) / 2));
+    }
+    offsets[index].offsetX = offsetX;
+    offsets[index].offsetY = offsetY;
+    const patch = {};
+    if (offsetX) patch.offsetX = offsetX;
+    if (offsetY) patch.offsetY = offsetY;
+    if (Object.keys(patch).length && view.alignmentKey) autoByView[view.alignmentKey] = patch;
+  }
+  return { autoByView, inputs, offsets };
+}
+function autoAlignViews(views, alphaThreshold, autoAlign) {
+  if (!Array.isArray(views)) return views;
+  const options = createDefaultConfig();
+  options.silhouette.alphaThreshold = alphaThreshold == null ? DEFAULT_CONFIG.silhouette.alphaThreshold : alphaThreshold;
+  options.alignment.autoAlign = autoAlign !== false;
+  options.alignment.autoByView = {};
+  const calculated = _calculateAutoAlignment(normalizeConfig(options), views);
+  let auxiliaryIndex = 0;
   return views.map(view => {
-    if (view.role === 'front' || !view.pixels) return { ...view, autoOffsetX: 0, autoOffsetY: 0 };
-    const bounds = opaqueBounds(view.pixels, thresh);
-    if (!bounds) return { ...view, autoOffsetX: 0, autoOffsetY: 0 };
-    // Align bottom (maxY of opaque pixels)
-    const offsetY = refBottom - bounds.maxY;
-    // Center horizontally
-    const viewCenterX = (bounds.minX + bounds.maxX) / 2;
-    const offsetX = Math.round(refCenterX - viewCenterX);
-    return { ...view, autoOffsetX: offsetX, autoOffsetY: offsetY };
+    const role = _normalizeViewRole(view && view.role);
+    if (role === 'front') return { ...view, role, autoOffsetX: 0, autoOffsetY: 0 };
+    const offset = calculated.offsets[auxiliaryIndex++] || { offsetX: 0, offsetY: 0 };
+    const normalized = { ...view, role, autoOffsetX: offset.offsetX, autoOffsetY: offset.offsetY };
+    const explicitId = typeof (view && view.id) === 'string' && view.id.trim();
+    if (explicitId) normalized.id = offset.id;
+    else delete normalized.id;
+    return normalized;
   });
+}
+function applyAutoAlignment(options, views) {
+  const cloned = _cloneConfig(options || {});
+  if (!cloned.alignment) cloned.alignment = _cloneConfig(DEFAULT_CONFIG.alignment);
+  if (typeof cloned.alignment.autoAlign !== 'boolean') cloned.alignment.autoAlign = DEFAULT_CONFIG.alignment.autoAlign;
+  cloned.alignment.autoByView = {};
+  const config = normalizeConfig(cloned);
+  if (!config.alignment.autoAlign) return cloned;
+  cloned.alignment.autoByView = _calculateAutoAlignment(config, views).autoByView;
+  return cloned;
 }
 function _mergeInferredViews(frontPixels, views, config) {
   if (!config.inference.enabled || !config.inference.back) return views;
@@ -2482,6 +2611,7 @@ const voxelRoot = (typeof window !== 'undefined') ? window : globalThis;
 voxelRoot.Voxel = {
   RECONSTRUCTION_MODES,
   MAX_DEPTH_LAYERS,
+  MAX_VOXEL_COUNT,
   canvasToPixels,
   validatePixels,
   preprocessPixels,
@@ -2492,6 +2622,7 @@ voxelRoot.Voxel = {
   normalizeConfig,
   inferViews,
   autoAlignViews,
+  applyAutoAlignment,
   opaqueBounds,
   findConnectedComponents,
   buildThinComponentMap,

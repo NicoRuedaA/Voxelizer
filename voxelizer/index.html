@@ -632,7 +632,7 @@ input[type=range]:focus-visible,
             <div class="row" style="margin-top:11px"><span class="lbl">Escala voxel <span class="flag">--scale</span></span><span class="val" id="vScale">1.0</span></div>
             <input type="range" id="scale" min="1" max="40" value="10">
             <div class="row" style="margin-top:11px"><span class="lbl">Nivel de detalle</span></div>
-            <div class="seg" id="lodSeg"><button data-lod="high" class="on">Alto</button><button data-lod="medium">Medio</button><button data-lod="low">Bajo</button></div>
+            <div class="seg" id="lodSeg" role="group" aria-label="Nivel de detalle de previsualización"><button type="button" data-lod="high" class="on" aria-pressed="true">Alto</button><button type="button" data-lod="medium" aria-pressed="false">Medio</button><button type="button" data-lod="low" aria-pressed="false">Bajo</button></div>
             <div class="hint" style="text-align:left">Reduce geometría para motores de juego. Alto = 1x, Medio = 2x, Bajo = 4x.</div>
           </div>
         </div>
@@ -692,6 +692,7 @@ input[type=range]:focus-visible,
 <script src="viewport.js"></script>
 <script src="voxel.js"></script>
 <script src="voxio.js"></script>
+<script src="palette-io.js"></script>
 <script src="zip.js"></script>
 <script src="app.js"></script>
 </body>
