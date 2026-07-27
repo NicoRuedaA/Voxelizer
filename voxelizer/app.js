@@ -12,9 +12,11 @@
   };
   const defaultConfig = Voxel.createDefaultConfig ? Voxel.createDefaultConfig() : null;
   const defaultAlignment = defaultConfig ? cloneData(defaultConfig.alignment) : {
-    autoFit: false,
+    autoAlign: true,
     side: { offsetX: 0, offsetY: 0, scale: 1, rotation: 0, flipX: false, autoFit: false },
     top: { offsetX: 0, offsetY: 0, scale: 1, rotation: 0, flipX: false, autoFit: false },
+    byView: {},
+    autoByView: {},
   };
   const defaultOpts = Voxel.defaultLegacyOptions ? Voxel.defaultLegacyOptions() : {
     depth: 6, alpha: 40, colors: 32, greedy: true, depthMode: 'uniform', relief: 1.0, scale: 1.0,
@@ -28,6 +30,7 @@
     sourceCanvas: null,  // full source canvas (pre-slice)
     name: '—',
     opts: { ...defaultOpts, useSilhouetteDepth: true, alignment: cloneData(defaultAlignment) },
+    previewLod: defaultOpts.lod || 'high',
     sheet: { c: 1, r: 1, frame: 0 },
     views: { side: null, top: null, depthMap: null },   // optional canvases for the active record
     showWire: false, showGrid: false,
@@ -37,7 +40,7 @@
     batchCancelRequested: false,
     batchProgress: { visible: false, done: 0, total: 0, label: 'Listo' },
     diagnosticViewIds: {},
-    autoAlignment: {},    // { side: { offsetX, offsetY }, back: { offsetX, offsetY }, ... }
+    autoAlignment: {},    // { [roleOrId]: { role, offsetX, offsetY } }
     paletteEdit: null,
   };
 
@@ -126,21 +129,8 @@
     const d = Math.max(0, n[0] * L.x + n[1] * L.y + n[2] * L.z);
     return 0.42 + 0.58 * d;
   }
-  function cloneOpts(opts = state.opts) {
-    const cloned = cloneData(opts);
-    // Merge auto-alignment into the transform for each role
-    if (state.autoAlignment) {
-      for (const [role, auto] of Object.entries(state.autoAlignment)) {
-        if (!auto || (auto.offsetX === 0 && auto.offsetY === 0)) continue;
-        // Find the right alignment slot for this role
-        const key = (role === 'left' || role === 'right' || role === 'side') ? 'side'
-          : (role === 'top' ? 'top' : null);
-        if (!key || !cloned.alignment[key]) continue;
-        cloned.alignment[key].offsetX = (cloned.alignment[key].offsetX || 0) + (auto.offsetX || 0);
-        cloned.alignment[key].offsetY = (cloned.alignment[key].offsetY || 0) + (auto.offsetY || 0);
-      }
-    }
-    return cloned;
+  function cloneOpts(opts = state.opts, views = []) {
+    return Voxel.applyAutoAlignment(opts, views);
   }
   function activeRecord() {
     return items.find(it => it.canvas === state.sourceCanvas) || null;
@@ -156,7 +146,8 @@
     if (!rec.alignment) rec.alignment = cloneData(defaultAlignment);
     if (!rec.alignment.side) rec.alignment.side = cloneData(defaultAlignment.side);
     if (!rec.alignment.top) rec.alignment.top = cloneData(defaultAlignment.top);
-    if (typeof rec.alignment.autoFit !== 'boolean') rec.alignment.autoFit = false;
+    if (typeof rec.alignment.autoAlign !== 'boolean') rec.alignment.autoAlign = true;
+    rec.alignment.autoByView = {};
     return rec.alignment;
   }
   function alignRef(kind) {
@@ -178,14 +169,41 @@
     wire = null;
   }
 
+  function hasPreviewFaces(result, lod) {
+    if (result.lodFaces && Object.prototype.hasOwnProperty.call(result.lodFaces, lod)) {
+      return Array.isArray(result.lodFaces[lod]) && result.lodFaces[lod].length > 0;
+    }
+    return lod === 'high' && Array.isArray(result.greedyFacesList) && result.greedyFacesList.length > 0;
+  }
+
+  function syncLodControls(result) {
+    [...$('lodSeg').children].forEach(button => {
+      const available = hasPreviewFaces(result, button.dataset.lod);
+      button.disabled = !available;
+      button.setAttribute('aria-disabled', available ? 'false' : 'true');
+    });
+  }
+
+  function previewFaces(result, lod = state.previewLod) {
+    if (hasPreviewFaces(result, lod)) {
+      return result.lodFaces && Array.isArray(result.lodFaces[lod])
+        ? result.lodFaces[lod] : result.greedyFacesList;
+    }
+    throw new RangeError(`LOD preview ${lod} is unavailable`);
+  }
+
   function buildModel(result) {
     disposeModel();
+    syncLodControls(result);
 
-    const faces = state.opts.greedy ? result.greedyFacesList : (result.naiveFacesList || result.greedyFacesList);
+    const selectedFaces = previewFaces(result);
+    const faces = state.previewLod === 'high' && !state.opts.greedy
+      ? (result.naiveFacesList || selectedFaces) : selectedFaces;
     const pal = result.palette;
     const surfaceMaterials = result.surfaceMaterials || pal.map(() => ({ metallic: 0, roughness: 0, emissive: 0 }));
     const hasPBR = surfaceMaterials.some(m => m && (m.metallic > 0 || m.roughness > 0 || m.emissive > 0));
-    if (state.opts.ao && result.grid && !hasPBR) Voxel.annotateAO(faces, result.grid, result.dims, state.opts.aoStrength);
+    const useAO = state.opts.ao && state.previewLod === 'high';
+    if (useAO && result.grid && !hasPBR) Voxel.annotateAO(faces, result.grid, result.dims, state.opts.aoStrength);
 
     const [DX, DY, DZ] = result.dims;
 
@@ -197,7 +215,7 @@
         const c = f.corners, s = shade(f.normal);
         const rgb = pal[f.color] || [200, 200, 200];
         const r = (rgb[0] / 255) * s, g = (rgb[1] / 255) * s, b = (rgb[2] / 255) * s;
-        const ao = f.ao;
+        const ao = useAO ? f.ao : null;
         for (let k = 0; k < 4; k++) {
           const a = ao ? ao[k] : 1;
           pos.push(c[k][0], c[k][1], c[k][2]); col.push(r * a, g * a, b * a);
@@ -650,19 +668,13 @@
     const views = getItemViews(items.find(it => it.canvas === state.sourceCanvas) || {}, state.sheet, state.sheet.frame);
     // Auto-align auxiliary views to front view
     const allViews = [{ role: 'front', pixels }, ...views.views];
-    const aligned = Voxel.autoAlignViews(allViews, state.opts.alpha);
-    const autoAlignment = {};
-    for (const v of aligned) {
-      if (v.autoOffsetX || v.autoOffsetY) {
-        autoAlignment[v.role] = { offsetX: v.autoOffsetX, offsetY: v.autoOffsetY };
-      }
-    }
-    state.autoAlignment = autoAlignment;
+    const previewOpts = cloneOpts(state.opts, allViews);
+    state.autoAlignment = cloneData(previewOpts.alignment.autoByView || {});
     state.busy = true;
     invalidatePreviewEvidence('Voxelizando…');
     refreshActionState();
     try {
-      const result = await voxelizePreview(pixels, cloneOpts(), views);
+      const result = await voxelizePreview(pixels, previewOpts, views);
       if (seq !== renderSeq) return;
       const ms = (performance.now() - t0);
       state.last = result;
@@ -980,15 +992,20 @@
   function baseName(name) {
     return name.replace(/\.[a-z0-9]+$/i, '');
   }
-  function collectResultFiles(base, result, wantObj, wantVox, wantGlb, wantFbx, opts = state.opts) {
+  function collectResultFiles(base, result, wantObj, wantVox, wantGlb, wantFbx, opts) {
+    const exportOpts = opts || state.opts;
+    const selectedLod = opts ? (opts.lod || 'high') : state.previewLod;
+    const hasSelectedFaces = result.lodFaces && Array.isArray(result.lodFaces[selectedLod]);
+    const lodOption = selectedLod === 'high' && !hasSelectedFaces ? {} : { lod: selectedLod };
     const files = [];
     if (wantObj) {
       const { obj, mtl } = VoxIO.exportOBJ(result, {
-        scale: opts.scale,
-        useAO: opts.ao,
-        aoStrength: opts.aoStrength,
+        scale: exportOpts.scale,
+        useAO: exportOpts.ao,
+        aoStrength: exportOpts.aoStrength,
         annotateAO: Voxel.annotateAO,
         mtlName: base + '.mtl',
+        ...lodOption,
       });
       files.push({ name: base + '.obj', data: obj, type: 'text/plain' });
       files.push({ name: base + '.mtl', data: mtl, type: 'text/plain' });
@@ -999,21 +1016,22 @@
     }
     if (wantGlb) {
       const bytes = VoxIO.exportGLB(result, {
-        scale: opts.scale,
-        useAO: opts.ao,
-        aoStrength: opts.aoStrength,
+        scale: exportOpts.scale,
+        useAO: exportOpts.ao,
+        aoStrength: exportOpts.aoStrength,
         annotateAO: Voxel.annotateAO,
+        ...lodOption,
       });
       files.push({ name: base + '.glb', data: bytes, type: 'application/octet-stream' });
     }
     if (wantFbx) {
-      const text = VoxIO.exportFBX(result, { scale: opts.scale });
+      const text = VoxIO.exportFBX(result, { scale: exportOpts.scale, ...lodOption });
       files.push({ name: base + '.fbx', data: text, type: 'text/plain' });
     }
     return files;
   }
 
-  function exportResultFiles(base, result, wantObj, wantVox, wantGlb, wantFbx, opts = state.opts) {
+  function exportResultFiles(base, result, wantObj, wantVox, wantGlb, wantFbx, opts) {
     const files = collectResultFiles(base, result, wantObj, wantVox, wantGlb, wantFbx, opts);
     files.forEach(file => downloadBlob(file.name, new Blob([file.data], { type: file.type })));
     return files.length;
@@ -1071,7 +1089,9 @@
     try {
       const progress = VoxelBatch.setProgressTotals(VoxelBatch.createProgress(manifest), manifest.totalFrames);
       for (let jobIndex = 0; jobIndex < manifest.totalJobs; jobIndex++) {
-          const job = VoxelBatch.jobAt(manifest, jobIndex);
+          const job = VoxelBatch.jobAt(manifest, jobIndex, {
+            applyAutoAlignment: Voxel.applyAutoAlignment,
+          });
           const rec = job.record, frame = job.frame, totalFrames = job.totalFrames;
           const recordProgress = progress[job.recordIndex];
           if (recordProgress.processed === 0) setItemStatus(rec, 'progress', totalFrames > 1 ? `0/${totalFrames}` : 'PROC');
@@ -1170,6 +1190,7 @@
     $('aoStr').disabled = !state.opts.ao;
     syncRange('aoStr', Math.round(state.opts.aoStrength * 100), 'vAoStr', v => v + '%');
     syncRange('scale', Math.round(state.opts.scale * 10), 'vScale', v => (v / 10).toFixed(1));
+    [...$('lodSeg').children].forEach(button => setPressed(button, button.dataset.lod === state.previewLod));
   }
   function syncHumanoidControls() {
     syncRange('humTorso', Math.round(state.opts.humTorso * 100), 'vHumTorso', v => v + '%');
@@ -1272,7 +1293,8 @@
     for (const kind of ['side', 'top', 'back', 'left', 'right']) {
       const el = $(kind + 'AutoAlign');
       if (!el) continue;
-      const align = state.autoAlignment && state.autoAlignment[kind === 'side' ? 'side' : kind];
+      const align = state.autoAlignment && (state.autoAlignment[kind]
+        || Object.entries(state.autoAlignment).find(([key]) => key.startsWith(`${kind}-`))?.[1]);
       if (align && (align.offsetX || align.offsetY)) {
         el.textContent = `Auto alineación: X${align.offsetX > 0 ? '+' : ''}${align.offsetX} Y${align.offsetY > 0 ? '+' : ''}${align.offsetY}`;
       } else {
@@ -1380,9 +1402,11 @@
   }));
   slider('darken', 'vDarken', v => state.opts.darken = v / 100, v => `${v}%`);
   [...$('lodSeg').children].forEach(button => button.addEventListener('click', () => {
+    if (button.disabled) return;
+    state.previewLod = button.dataset.lod;
     state.opts.lod = button.dataset.lod;
-    [...$('lodSeg').children].forEach(item => item.classList.toggle('on', item === button));
-    recompute();
+    [...$('lodSeg').children].forEach(item => setPressed(item, item === button));
+    if (state.last) buildModel(effectiveResult());
   }));
 
   // depth mode (segmented) + relief strength
@@ -1462,6 +1486,8 @@
     state.opts.ao = defaultOpts.ao;
     state.opts.aoStrength = defaultOpts.aoStrength;
     state.opts.scale = defaultOpts.scale;
+    state.previewLod = defaultOpts.lod || 'high';
+    state.opts.lod = state.previewLod;
     syncMeshControls();
     recompute();
   });
@@ -1667,6 +1693,7 @@
     renderer,
     setCameraMode,
     state,
+    cloneOpts,
     buildModel,
     invalidatePreviewEvidence,
     refreshActionState,

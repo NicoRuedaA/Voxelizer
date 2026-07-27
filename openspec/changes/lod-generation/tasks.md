@@ -35,22 +35,22 @@ Chain strategy: stacked-to-main
 
 ## Phase 2: Export Integration
 
-- [ ] 2.1 RED → GREEN: Test and update `exportOBJ` to select `result.lodFaces[options.lod]` and disable AO for non-high LOD.
-- [ ] 2.2 RED → GREEN: Test and update `buildIndexedMesh` and `exportGLB` to honor `options.lod` and validate empty selected LOD.
-- [ ] 2.3 RED → GREEN: Test and update `exportFBX` to honor `options.lod` and validate empty selected LOD.
-- [ ] 2.4 RED → GREEN: Test and update `applyRemap` in `voxelizer/palette-io.js` to remap `lodFaces.high/medium/low`.
+- [x] 2.1 RED → GREEN: Test and update `exportOBJ` to select `result.lodFaces[options.lod]` and disable AO for non-high LOD.
+- [x] 2.2 RED → GREEN: Test and update `buildIndexedMesh` and `exportGLB` to honor `options.lod` and validate empty selected LOD.
+- [x] 2.3 RED → GREEN: Test and update `exportFBX` to honor `options.lod` and validate empty selected LOD.
+- [x] 2.4 RED → GREEN: Test and update `applyRemap` in `voxelizer/palette-io.js` to remap `lodFaces.high/medium/low`.
 
 ## Phase 3: UI Wiring
 
-- [ ] 3.1 Add segmented LOD selector in Mesh group of `voxelizer/index.html`.
-- [ ] 3.2 Add `previewLod` state and event listener in `voxelizer/app.js`.
-- [ ] 3.3 Modify `buildModel` to rebuild from `result.lodFaces[state.previewLod]`.
-- [ ] 3.4 Pass `options.lod` from `state.previewLod` to `exportOBJ`, `exportGLB`, and `exportFBX` calls.
-- [ ] 3.5 RED → GREEN: Test default `mesh.lod` is `high` and exporters fall back to `greedyFacesList`.
-- [ ] 3.6 RED → GREEN: Test preview LOD switching rebuilds without re-voxelizing.
+- [x] 3.1 Add segmented LOD selector in Mesh group of `voxelizer/index.html`.
+- [x] 3.2 Add `previewLod` state and event listener in `voxelizer/app.js`.
+- [x] 3.3 Modify `buildModel` to rebuild from `result.lodFaces[state.previewLod]`.
+- [x] 3.4 Pass `options.lod` from `state.previewLod` to `exportOBJ`, `exportGLB`, and `exportFBX` calls.
+- [x] 3.5 RED → GREEN: Test default `mesh.lod` is `high` and exporters fall back to `greedyFacesList`.
+- [x] 3.6 RED → GREEN: Test preview LOD switching rebuilds without re-voxelizing.
 
 ## Phase 4: Verification
 
-- [ ] 4.1 Run `node --test --test-reporter=spec tests/voxelizer.test.js`.
-- [ ] 4.2 Run `node --check` on modified `voxelizer/*.js` files.
-- [ ] 4.3 Smoke test: export `medium` and `low` GLB/FBX/OBJ and load in viewers.
+- [x] 4.1 Run `node --test --test-reporter=spec tests/voxelizer.test.js`.
+- [x] 4.2 Run `node --check` on modified `voxelizer/*.js` files.
+- [ ] 4.3 Smoke test: export `medium` and `low` GLB/FBX/OBJ and load in viewers. (manual)

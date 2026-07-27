@@ -9,6 +9,7 @@
   const MAX_VOX_EXPORT_BYTES = 16 * 1024 * 1024;
   const MAX_FBX_EXPORT_BYTES = 16 * 1024 * 1024;
   const VOX_FIXED_BYTES = 1096;
+  const LOD_LEVELS = ['high', 'medium', 'low'];
 
   function exportError(code, message) {
     const error = new RangeError(message);
@@ -45,16 +46,33 @@
     return { cs, ao };
   }
 
+  function selectLodFaces(result, options) {
+    const explicit = Object.prototype.hasOwnProperty.call(options, 'lod');
+    const lod = explicit ? options.lod : (result.selectedLod || 'high');
+    if (explicit && !LOD_LEVELS.includes(lod)) {
+      throw exportError('LOD_INVALID', `Invalid LOD "${String(lod)}"; expected high, medium, or low`);
+    }
+    const lodFaces = result.lodFaces && result.lodFaces[lod];
+    if (explicit && !Array.isArray(lodFaces)) {
+      throw exportError('LOD_FACES_INVALID', `Selected ${lod} LOD face list is missing or invalid`);
+    }
+    return { lod, faces: Array.isArray(lodFaces) ? lodFaces : result.greedyFacesList, explicit };
+  }
+
   function exportOBJ(result, opts) {
     const options = opts || {};
     const scale = options.scale == null ? 1 : options.scale;
-    const useAO = !!options.useAO;
+    const selection = selectLodFaces(result, options);
+    const useAO = !!options.useAO && selection.lod === 'high';
     const aoStrength = options.aoStrength == null ? 0.8 : options.aoStrength;
     const annotateAO = options.annotateAO;
     const mtlName = options.mtlName || 'model.mtl';
-    const faces = result.greedyFacesList;
+    const faces = selection.faces;
     const pal = result.palette;
     const [DX, DY, DZ] = result.dims;
+    if (!faces || faces.length === 0) {
+      throw exportError('LOD_FACES_EMPTY', `Cannot export OBJ: selected ${selection.lod} LOD is empty`);
+    }
     if (useAO && result.grid && typeof annotateAO === 'function') {
       annotateAO(faces, result.grid, result.dims, aoStrength);
     }
@@ -198,13 +216,18 @@
   function buildIndexedMesh(result, opts) {
     const options = opts || {};
     const scale = options.scale == null ? 1 : options.scale;
-    const useAO = !!options.useAO;
+    const selection = selectLodFaces(result, options);
+    const useAO = !!options.useAO && selection.lod === 'high';
     const aoStrength = options.aoStrength == null ? 0.8 : options.aoStrength;
     const annotateAO = options.annotateAO;
     const vertexColors = !!options.vertexColors;
-    const faces = result.greedyFacesList;
+    const faces = selection.faces;
     const pal = result.palette;
     const [DX, DY, DZ] = result.dims;
+
+    if (!faces || faces.length === 0) {
+      throw exportError('LOD_FACES_EMPTY', `Cannot build indexed mesh: selected ${selection.lod} LOD is empty`);
+    }
 
     if (useAO && result.grid && typeof annotateAO === 'function') {
       annotateAO(faces, result.grid, result.dims, aoStrength);
@@ -229,7 +252,7 @@
         positions.push((cs[i][2] - DZ / 2) * scale);
         normals.push(face.normal[0], face.normal[1], face.normal[2]);
         if (vertexColors) {
-          const a = ao[i];
+          const a = selection.lod === 'high' ? ao[i] : 1;
           colors.push((rgb[0] / 255) * a);
           colors.push((rgb[1] / 255) * a);
           colors.push((rgb[2] / 255) * a);
@@ -266,9 +289,10 @@
 
   function exportGLB(result, opts) {
     const options = opts || {};
-    const faces = result.greedyFacesList;
+    const selection = selectLodFaces(result, options);
+    const faces = selection.faces;
     if (!faces || faces.length === 0) {
-      throw new RangeError('Cannot export GLB: greedyFacesList is empty');
+      throw exportError('LOD_FACES_EMPTY', `Cannot export GLB: selected ${selection.lod} LOD is empty`);
     }
 
     const mesh = buildIndexedMesh(result, options);
@@ -416,12 +440,15 @@
 
   function exportFBX(result, opts) {
     const options = opts || {};
-    const faces = result.greedyFacesList;
+    const selection = selectLodFaces(result, options);
+    const faces = selection.faces;
     if (!faces || faces.length === 0) {
-      throw new RangeError('Cannot export FBX: greedyFacesList is empty');
+      throw exportError('LOD_FACES_EMPTY', `Cannot export FBX: selected ${selection.lod} LOD is empty`);
     }
 
-    const mesh = buildIndexedMesh(result, { scale: options.scale });
+    const meshOptions = { scale: options.scale };
+    if (selection.explicit) meshOptions.lod = selection.lod;
+    const mesh = buildIndexedMesh(result, meshOptions);
     const pal = result.palette || [];
     const surfaceMaterials = result.surfaceMaterials || pal.map(() => ({ metallic: 0, roughness: 0, emissive: 0 }));
 
