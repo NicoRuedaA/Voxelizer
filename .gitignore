@@ -6,3 +6,6 @@ Desktop.ini
 
 node_modules/
 coverage/
+
+.atl/
+.codegraph/
